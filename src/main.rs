@@ -158,10 +158,52 @@ struct PingTask {
     interval: u64,
 }
 
+/// A frame in the shape of a JSON-RPC notification, without the `"jsonrpc"`
+/// member: no hub has ever read it, and it is 16 bytes of every report.
 fn notify(method: &str, params: serde_json::Value) -> Message {
-    Message::Text(
-        serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string().into(),
-    )
+    Message::Text(serde_json::json!({"method": method, "params": params}).to_string().into())
+}
+
+#[derive(Deserialize)]
+struct Capabilities {
+    #[serde(default)]
+    sticky: Vec<String>,
+}
+
+/// The report fields the hub has declared it fills in while unchanged, and the
+/// value of each as this connection last sent it. A hub that declares none, as
+/// every hub before the declaration existed, receives whole reports. Held for
+/// one connection only: the next starts from whole reports again.
+#[derive(Default)]
+struct Sticky {
+    keys: Vec<String>,
+    sent: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Sticky {
+    /// Each field is decided once per report: named twice, a changed value
+    /// would be recorded on the first pass and dropped as unchanged on the
+    /// second, and the hub would keep the old one.
+    fn new(mut keys: Vec<String>) -> Self {
+        keys.sort();
+        keys.dedup();
+        Sticky { keys, ..Sticky::default() }
+    }
+
+    fn omit_unchanged(&mut self, report: &mut serde_json::Value) {
+        let Some(fields) = report.as_object_mut() else { return };
+        for key in &self.keys {
+            match fields.get(key) {
+                Some(value) if self.sent.get(key) == Some(value) => {
+                    fields.remove(key);
+                }
+                Some(value) => {
+                    self.sent.insert(key.clone(), value.clone());
+                }
+                None => {}
+            }
+        }
+    }
 }
 
 /// Writes under a deadline drawn from the remaining silence budget.
@@ -187,6 +229,24 @@ async fn send(
         .await
         .map_err(|_| anyhow!("write stalled for {}s", budget.as_secs()))?
         .context("write")
+}
+
+/// An error and its causes joined by `: ` as `{:#}` prints them, skipping a
+/// cause whose text the line already ends with. Tungstenite folds its source
+/// into its own message, so `{:#}` alone would print the cause twice:
+/// `IO error: Connection reset by peer (os error 104): Connection reset by peer (os error 104)`.
+fn causes(e: &anyhow::Error) -> String {
+    let mut line = String::new();
+    for cause in e.chain().map(ToString::to_string) {
+        if line.ends_with(&cause) {
+            continue;
+        }
+        if !line.is_empty() {
+            line.push_str(": ");
+        }
+        line.push_str(&cause);
+    }
+    line
 }
 
 /// Remaining silence budget, measured from the last sign of life.
@@ -280,7 +340,7 @@ async fn run_agent() -> Result<()> {
         if let Err(e) =
             session(&url, &args.token, &mut collector, args.interval, &mut connected, &mut updater).await
         {
-            eprintln!("session ended: {e:#}");
+            eprintln!("session ended: {}", causes(&e));
         }
         wait = reconnect_wait(wait, connected.map_or(Duration::ZERO, |t: Instant| t.elapsed()));
         tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -386,7 +446,7 @@ async fn session(
     };
     let (mut ws, peer) = tokio::time::timeout(CONNECT_DEADLINE, connect)
         .await
-        .with_context(|| format!("no connection after {}s", CONNECT_DEADLINE.as_secs()))??;
+        .map_err(|_| anyhow!("no connection after {}s", CONNECT_DEADLINE.as_secs()))??;
     eprintln!("connected to {peer}");
     *connected = Some(Instant::now());
     let glimpse_from = |facts: &Facts| {
@@ -417,6 +477,7 @@ async fn session(
 
     let (result_tx, mut result_rx) = mpsc::channel::<Message>(64);
     let mut ping_tasks: Vec<(PingTask, tokio::task::JoinHandle<()>)> = Vec::new();
+    let mut sticky = Sticky::default();
     // The baseline is taken a second before the first report, which then
     // measures CPU and network over that second rather than over nothing --
     // all a freshly started process has -- or over the outage since the
@@ -442,7 +503,8 @@ async fn session(
                 if let Err(e) = sent { break Err(e); }
             }
             _ = ticker.tick() => {
-                let m = serde_json::to_value(collector.collect())?;
+                let mut m = serde_json::to_value(collector.collect())?;
+                sticky.omit_unchanged(&mut m);
                 if let Err(e) = send(&mut ws, notify("report", m), remaining(last_frame)).await { break Err(e); }
             }
             _ = recheck.tick() => {
@@ -481,6 +543,11 @@ async fn session(
                                 "ping.tasks" => {
                                     if let Ok(tasks) = serde_json::from_value::<Vec<PingTask>>(rpc.params) {
                                         respawn_ping_tasks(&mut ping_tasks, tasks, &result_tx);
+                                    }
+                                }
+                                "capabilities" => {
+                                    if let Ok(caps) = serde_json::from_value::<Capabilities>(rpc.params) {
+                                        sticky = Sticky::new(caps.sticky);
                                     }
                                 }
                                 "agent.upgrade" => match serde_json::from_value::<upgrade::Request>(rpc.params).map_err(anyhow::Error::from).and_then(|request| updater.request(request)) {
@@ -578,7 +645,7 @@ async fn glimpse(url: String, token: String, host: String, port: u16, v6: bool) 
                 eprintln!("the hub answered {status} on its echo route over {family}; its exit there is not recorded");
                 return;
             }
-            Ok(Err(e)) => eprintln!("the hub could not be reached over {family}: {e:#}"),
+            Ok(Err(e)) => eprintln!("the hub could not be reached over {family}: {}", causes(&e)),
             Err(_) => eprintln!("the hub could not be reached over {family}: no answer"),
         }
         if attempt < GLIMPSE_TRIES {
@@ -621,7 +688,8 @@ async fn dial(host: &str, port: u16, prefer_v4: bool) -> Result<TcpStream> {
     if prefer_v4 {
         addrs.sort_by_key(|a| !a.is_ipv4());
     }
-    connect_first(&addrs).await.with_context(|| format!("connect {host}"))
+    // Each failure already names its address, the host as resolved.
+    connect_first(&addrs).await.context("connect")
 }
 
 /// The first of `addrs` to accept, each but the last given [`DIAL_FALLBACK`].
@@ -946,6 +1014,9 @@ mod tests {
             e.contains(&format!("{dead}: timed out")) && e.contains("127.0.0.1:1:"),
             "each failure is named: {e}"
         );
+        // The last address has no fallback timer of its own.
+        let alone = tokio::time::timeout(DIAL_FALLBACK * 2, connect_using(&[dead], connect)).await;
+        assert!(alone.is_err(), "the last address must have the full connection deadline");
     }
 
     /// Where `localhost` resolves to ::1 before 127.0.0.1, only the preference
@@ -1058,10 +1129,47 @@ mod tests {
     }
 
     #[test]
+    fn a_log_line_names_each_cause_once() {
+        use tokio_tungstenite::tungstenite::error::ProtocolError;
+        for e in [
+            WsError::Io(std::io::ErrorKind::ConnectionReset.into()),
+            WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+        ] {
+            let e = anyhow::Error::new(e).context("write");
+            let (line, cause) = (causes(&e), e.root_cause().to_string());
+            assert!(line.starts_with("write: "), "{line}");
+            assert_eq!(line.matches(&cause).count(), 1, "{line}");
+        }
+        // A cause the message above it does not repeat stays in the line.
+        assert_eq!(causes(&anyhow!("reset").context("write")), "write: reset");
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_names_the_address_once() {
+        let line = causes(&dial("127.0.0.1", 1, false).await.unwrap_err());
+        assert!(line.starts_with("connect: 127.0.0.1:1: "), "{line}");
+        assert_eq!(line.matches("127.0.0.1").count(), 1, "{line}");
+    }
+
+    #[test]
     fn the_token_travels_in_the_authorization_header_alone() {
         let request = authorized("wss://hub.example.com/api/agent/ws", "s3cret").unwrap();
         assert_eq!(request.headers()["authorization"], "Bearer s3cret");
         assert!(!request.uri().to_string().contains("s3cret"));
+    }
+
+    /// The hub sends every assigned task in one `ping.tasks` frame. A full list
+    /// of the longest targets a DNS name allows must fit under MAX_MESSAGE, or
+    /// the agent would end the session on that frame and receive it again on
+    /// every reconnect.
+    #[test]
+    fn a_full_task_list_fits_in_one_frame() {
+        let target = format!("{}:65535", "a".repeat(253));
+        let tasks: Vec<_> = (0..MAX_PING_TASKS as i64)
+            .map(|id| serde_json::json!({"id": i64::MAX - id, "target": target, "interval": 3600}))
+            .collect();
+        let frame = notify("ping.tasks", serde_json::json!(tasks));
+        assert!(frame.len() <= MAX_MESSAGE, "{} bytes", frame.len());
     }
 
     #[test]
@@ -1104,5 +1212,31 @@ mod tests {
         let flood = (0..500).map(|id| task(id, "f:6", 60)).collect();
         respawn_ping_tasks(&mut running, flood, &tx);
         assert_eq!(running.len(), MAX_PING_TASKS, "the hub does not choose how many probes run");
+    }
+
+    #[test]
+    fn a_report_leaves_out_only_what_the_hub_fills_and_this_connection_sent() {
+        let report = |disk: u64| serde_json::json!({"boot_id": "b", "disk_total": disk, "cpu": 1.0});
+        let mut old_hub = Sticky::default();
+        let mut m = report(5);
+        old_hub.omit_unchanged(&mut m);
+        old_hub.omit_unchanged(&mut m);
+        assert_eq!(m, report(5), "a hub that declared nothing gets every field");
+
+        let mut sticky = Sticky { keys: vec!["boot_id".into(), "disk_total".into()], ..Sticky::default() };
+        let mut first = report(5);
+        sticky.omit_unchanged(&mut first);
+        assert_eq!(first, report(5), "the first report of a connection is whole");
+        let mut same = report(5);
+        sticky.omit_unchanged(&mut same);
+        assert_eq!(same, serde_json::json!({"cpu": 1.0}));
+        let mut resized = report(6);
+        sticky.omit_unchanged(&mut resized);
+        assert_eq!(resized, serde_json::json!({"disk_total": 6, "cpu": 1.0}));
+
+        let mut twice = Sticky::new(vec!["disk_total".into(), "disk_total".into()]);
+        let mut first = report(5);
+        twice.omit_unchanged(&mut first);
+        assert_eq!(first, report(5), "a field named twice still goes out when it is new");
     }
 }
